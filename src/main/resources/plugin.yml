@@ -1,0 +1,14 @@
+name: DownloaderPlugin
+version: '1.0-SNAPSHOT'
+main: org.rexi.downloaderPlugin.DownloaderPlugin
+api-version: '1.20'
+commands:
+  startdownload:
+    usage: /startdownload <url>
+    description: Descarga un archivo desde una URL (solo consola)
+  cancelDownload:
+    usage: /cancelDownload
+    description: Cancela la descarga en curso (solo consola)
+  statusdownload:
+    usage: /statusdownload
+    description: Muestra el progreso actual de la descarga
