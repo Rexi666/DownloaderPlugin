@@ -1,10 +1,11 @@
 plugins {
     id 'java'
     id("xyz.jpenilla.run-paper") version "2.3.1"
+    id 'com.gradleup.shadow' version '8.3.6'
 }
 
 group = 'org.rexi'
-version = '1.1-SNAPSHOT'
+version = '1.2'
 
 repositories {
     mavenCentral()
@@ -20,6 +21,12 @@ repositories {
 
 dependencies {
     compileOnly("io.papermc.paper:paper-api:1.21.1-R0.1-SNAPSHOT")
+
+    def libtorrentVersion = "2.1.0-39"
+    implementation("org.libtorrent4j:libtorrent4j:$libtorrentVersion")
+    runtimeOnly("org.libtorrent4j:libtorrent4j-windows:$libtorrentVersion")
+    runtimeOnly("org.libtorrent4j:libtorrent4j-linux:$libtorrentVersion")
+    runtimeOnly("org.libtorrent4j:libtorrent4j-macos:$libtorrentVersion")
 }
 
 tasks {
@@ -44,4 +51,12 @@ tasks.withType(JavaCompile).configureEach {
     if (targetJavaVersion >= 10 || JavaVersion.current().isJava10Compatible()) {
         options.release.set(targetJavaVersion)
     }
+}
+
+tasks.named('jar') {
+    archiveClassifier = 'plain'
+}
+
+tasks.named('shadowJar') {
+    archiveClassifier = ''
 }

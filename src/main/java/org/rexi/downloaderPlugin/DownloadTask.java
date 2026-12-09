@@ -1,11 +1,26 @@
 package org.rexi.downloaderPlugin;
 
 import org.bukkit.command.CommandSender;
+import org.libtorrent4j.AlertListener;
+import org.libtorrent4j.SessionManager;
+import org.libtorrent4j.TorrentHandle;
+import org.libtorrent4j.TorrentInfo;
+import org.libtorrent4j.TorrentStatus;
+import org.libtorrent4j.alerts.AddTorrentAlert;
+import org.libtorrent4j.alerts.Alert;
+import org.libtorrent4j.alerts.AlertType;
+import org.libtorrent4j.swig.torrent_flags_t;
 
-import java.io.*;
-import java.net.*;
-import java.nio.charset.StandardCharsets;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URI;
+import java.net.URL;
 import java.nio.file.*;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
 
 public class DownloadTask implements Runnable {
 
@@ -13,8 +28,9 @@ public class DownloadTask implements Runnable {
     private final CommandSender sender;
     private final String urlString;
     private volatile boolean cancelled = false;
-    private long totalBytes = -1;
-    private long downloadedBytes = 0;
+    private volatile long totalBytes = -1;
+    private volatile long downloadedBytes = 0;
+    private volatile HttpURLConnection activeConnection;
 
     public DownloadTask(DownloaderPlugin plugin, CommandSender sender, String urlString) {
         this.plugin = plugin;
@@ -31,30 +47,73 @@ public class DownloadTask implements Runnable {
         }, 0L, 200L); // cada 200 ticks = 10 segundos
 
         try {
-            URL url = new URL(urlString);
-            String fileName = URLDecoder.decode(Paths.get(url.getPath()).getFileName().toString(), StandardCharsets.UTF_8);
-            File outputFile = new File("plugins/Descargas", fileName);
+            Path downloadDirectory = Paths.get("plugins", "Descargas");
+            Files.createDirectories(downloadDirectory);
 
-            if (!outputFile.getParentFile().exists()) {
-                outputFile.getParentFile().mkdirs();
+            if (urlString.regionMatches(true, 0, "magnet:", 0, "magnet:".length())) {
+                downloadTorrent(urlString, null, downloadDirectory);
+            } else {
+                URI source = URI.create(urlString);
+                if (!"http".equalsIgnoreCase(source.getScheme())
+                        && !"https".equalsIgnoreCase(source.getScheme())) {
+                    throw new IOException("La URL debe usar HTTP o HTTPS, o ser un enlace magnet.");
+                }
+
+                if (source.getPath() != null && source.getPath().toLowerCase().endsWith(".torrent")) {
+                    Path dataDirectory = plugin.getDataFolder().toPath();
+                    Files.createDirectories(dataDirectory);
+                    Path torrentFile = Files.createTempFile(dataDirectory, "torrent-", ".torrent");
+                    try {
+                        downloadHttp(source.toURL(), torrentFile);
+                        if (!cancelled) {
+                            downloadTorrent(null, torrentFile.toFile(), downloadDirectory);
+                        }
+                    } finally {
+                        Files.deleteIfExists(torrentFile);
+                    }
+                } else {
+                    Path sourcePath = Paths.get(source.getPath() == null ? "" : source.getPath());
+                    Path sourceFileName = sourcePath.getFileName();
+                    String fileName = sourceFileName == null ? "" : sourceFileName.toString();
+                    if (fileName.isBlank()) {
+                        fileName = "download";
+                    }
+                    downloadHttp(source.toURL(), downloadDirectory.resolve(fileName));
+                }
             }
 
-            plugin.getLogger().info("Iniciando descarga de: " + fileName);
+            if (!cancelled) {
+                plugin.getLogger().info("Descarga completada.");
+                sendMessage("§aDescarga completada.");
+            }
+        } catch (Exception e) {
+            if (!cancelled) {
+                plugin.getLogger().log(Level.SEVERE, "Error al descargar: " + e.getMessage(), e);
+                sendMessage("§cError al descargar: " + e.getMessage());
+            }
+        } finally {
+            plugin.getServer().getScheduler().cancelTask(taskId);
+            plugin.setCurrentDownloadTask(null);
+        }
+    }
 
-            // Usamos HttpURLConnection para controlar la descarga
-            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+    private void downloadHttp(URL url, Path outputFile) throws IOException {
+        Files.createDirectories(outputFile.getParent());
+        plugin.getLogger().info("Iniciando descarga de: " + outputFile.getFileName());
+
+        HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+        activeConnection = connection;
+        try {
             connection.setRequestMethod("GET");
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(15000);
             connection.connect();
-
-            totalBytes = connection.getContentLengthLong(); // Obtener el tamaño total del archivo
+            totalBytes = connection.getContentLengthLong();
 
             try (InputStream in = connection.getInputStream();
-                 OutputStream out = new FileOutputStream(outputFile)) {
-
+                 OutputStream out = Files.newOutputStream(outputFile)) {
                 byte[] buffer = new byte[8192];
                 int bytesRead;
-
-                // Empezamos a leer y escribir en bloques
                 while (!cancelled && (bytesRead = in.read(buffer)) != -1) {
                     out.write(buffer, 0, bytesRead);
                     downloadedBytes += bytesRead;
@@ -62,22 +121,73 @@ public class DownloadTask implements Runnable {
             }
 
             if (cancelled) {
-                outputFile.delete();
+                Files.deleteIfExists(outputFile);
                 plugin.getLogger().info("Descarga cancelada.");
-            } else {
-                plugin.getLogger().info("Descarga completada: " + fileName);
+            }
+        } finally {
+            activeConnection = null;
+            connection.disconnect();
+        }
+    }
+
+    private void downloadTorrent(String magnetUri, File torrentFile, Path downloadDirectory) throws Exception {
+        SessionManager session = new SessionManager();
+        AtomicReference<TorrentHandle> torrentHandle = new AtomicReference<>();
+        session.addListener(new AlertListener() {
+            @Override
+            public int[] types() {
+                return null;
             }
 
-        } catch (Exception e) {
-            plugin.getLogger().severe("Error al descargar: " + e.getMessage());
+            @Override
+            public void alert(Alert<?> alert) {
+                if (alert.type() == AlertType.ADD_TORRENT) {
+                    TorrentHandle handle = ((AddTorrentAlert) alert).handle();
+                    torrentHandle.set(handle);
+                    handle.resume();
+                }
+            }
+        });
+
+        try {
+            session.start();
+            if (magnetUri != null) {
+                plugin.getLogger().info("Iniciando descarga torrent desde enlace magnet.");
+                session.download(magnetUri, downloadDirectory.toFile(), new torrent_flags_t());
+            } else {
+                plugin.getLogger().info("Iniciando descarga torrent desde archivo .torrent.");
+                session.download(new TorrentInfo(torrentFile), downloadDirectory.toFile());
+            }
+
+            while (!cancelled) {
+                TorrentHandle handle = torrentHandle.get();
+                if (handle != null && handle.isValid()) {
+                    TorrentStatus status = handle.status();
+                    downloadedBytes = status.totalWantedDone();
+                    totalBytes = status.totalWanted();
+                    if (status.isFinished()) {
+                        break;
+                    }
+                }
+                Thread.sleep(1000L);
+            }
         } finally {
-            plugin.getServer().getScheduler().cancelTask(taskId);
-            plugin.setCurrentDownloadTask(null);
+            session.stop();
+        }
+    }
+
+    private void sendMessage(String message) {
+        if (plugin.isEnabled()) {
+            plugin.getServer().getScheduler().runTask(plugin, () -> sender.sendMessage(message));
         }
     }
 
     public void cancel() {
         this.cancelled = true;
+        HttpURLConnection connection = activeConnection;
+        if (connection != null) {
+            connection.disconnect();
+        }
     }
 
     public boolean isCancelled() {
@@ -94,7 +204,7 @@ public class DownloadTask implements Runnable {
 
     public int getProgressPercent() {
         if (totalBytes <= 0) return -1;
-        return (int) ((downloadedBytes * 100) / totalBytes);
+        return (int) Math.min(100, downloadedBytes * 100.0 / totalBytes);
     }
 
     private String getStatusMessage() {
@@ -120,7 +230,7 @@ public class DownloadTask implements Runnable {
 
     private String createProgressBar(int percent) {
         int totalBars = 20;
-        int filledBars = (percent * totalBars) / 100;
+        int filledBars = percent < 0 ? 0 : (percent * totalBars) / 100;
         int emptyBars = totalBars - filledBars;
 
         return "█".repeat(filledBars) + "░".repeat(emptyBars);

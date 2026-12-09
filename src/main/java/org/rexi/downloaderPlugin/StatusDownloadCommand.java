@@ -48,7 +48,7 @@ public class StatusDownloadCommand implements CommandExecutor {
 
     private String createProgressBar(int percent) {
         int totalBars = 20;
-        int filledBars = (percent * totalBars) / 100;
+        int filledBars = percent < 0 ? 0 : (percent * totalBars) / 100;
         int emptyBars = totalBars - filledBars;
 
         return "[" +

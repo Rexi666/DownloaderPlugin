@@ -17,8 +17,8 @@ public class DownloadCommand implements CommandExecutor {
             return true;
         }
 
-        if (args.length != 1) {
-            sender.sendMessage("§cUso: /startdownload <url>");
+        if (args.length < 1) {
+            sender.sendMessage("§cUso: /startdownload <url|magnet>");
             return true;
         }
 
@@ -27,8 +27,8 @@ public class DownloadCommand implements CommandExecutor {
             return true;
         }
 
-        String urlString = args[0];
-        sender.sendMessage("§eRecibiendo URL: " + urlString);
+        String urlString = String.join(" ", args);
+        sender.sendMessage("§eIniciando descarga: " + urlString);
         plugin.setCurrentDownloadTask(new DownloadTask(plugin, sender, urlString));
         plugin.getServer().getScheduler().runTaskAsynchronously(plugin, plugin.getCurrentDownloadTask());
 

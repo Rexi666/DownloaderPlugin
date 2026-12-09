@@ -4,8 +4,8 @@ main: org.rexi.downloaderPlugin.DownloaderPlugin
 api-version: '1.20'
 commands:
   startdownload:
-    usage: /startdownload <url>
-    description: Descarga un archivo desde una URL (solo consola)
+    usage: /startdownload <url|magnet>
+    description: Descarga un archivo HTTP(S), un archivo .torrent o un enlace magnet (solo consola)
   cancelDownload:
     usage: /cancelDownload
     description: Cancela la descarga en curso (solo consola)
