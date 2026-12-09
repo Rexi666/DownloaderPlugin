@@ -133,7 +133,9 @@ public class DownloadTask implements Runnable {
     private void downloadTorrent(String magnetUri, File torrentFile, Path downloadDirectory) throws Exception {
         SessionManager session = new SessionManager();
         AtomicReference<TorrentHandle> torrentHandle = new AtomicReference<>();
-        session.addListener(new AlertListener() {
+
+        // 1. Guardar referencia fuerte al listener para evitar que el GC libere el puntero SWIG
+        AlertListener listener = new AlertListener() {
             @Override
             public int[] types() {
                 return null;
@@ -141,23 +143,46 @@ public class DownloadTask implements Runnable {
 
             @Override
             public void alert(Alert<?> alert) {
-                if (alert.type() == AlertType.ADD_TORRENT) {
-                    TorrentHandle handle = ((AddTorrentAlert) alert).handle();
-                    torrentHandle.set(handle);
-                    handle.resume();
+                try {
+                    if (alert.type() == AlertType.ADD_TORRENT) {
+                        TorrentHandle handle = ((AddTorrentAlert) alert).handle();
+                        torrentHandle.set(handle);
+                        handle.resume();
+                    }
+                } catch (Throwable t) {
+                    plugin.getLogger().log(Level.WARNING, "Error en alerta de libtorrent", t);
                 }
             }
-        });
+        };
+
+        session.addListener(listener);
 
         try {
-            session.start();
+            // 2. Desactivar UPnP/NAT-PMP mediante settings_pack.bool_types
+            org.libtorrent4j.SettingsPack sp = new org.libtorrent4j.SettingsPack();
+            sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_upnp.swigValue(), false);
+            sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_natpmp.swigValue(), false);
+            session.start(new org.libtorrent4j.SessionParams(sp));
+
+            File saveDir = downloadDirectory.toAbsolutePath().toFile();
+            TorrentInfo torrentInfo;
+
             if (magnetUri != null) {
-                plugin.getLogger().info("Iniciando descarga torrent desde enlace magnet.");
-                session.download(magnetUri, downloadDirectory.toFile(), new torrent_flags_t());
+                plugin.getLogger().info("Obteniendo metadatos del enlace magnet (puede tardar unos segundos)...");
+                // Descarga los metadatos del magnet (timeout de 60 segundos) y crea el TorrentInfo
+                byte[] metadata = session.fetchMagnet(magnetUri, 60, saveDir);
+                if (metadata == null) {
+                    throw new IOException("No se pudieron obtener los metadatos del enlace magnet (tiempo agotado o sin peers).");
+                }
+                torrentInfo = TorrentInfo.bdecode(metadata);
+                plugin.getLogger().info("Metadatos obtenidos. Iniciando descarga de: " + torrentInfo.name());
             } else {
                 plugin.getLogger().info("Iniciando descarga torrent desde archivo .torrent.");
-                session.download(new TorrentInfo(torrentFile), downloadDirectory.toFile());
+                torrentInfo = new TorrentInfo(torrentFile);
             }
+
+            // 3. Ahora ambos casos usan download(TorrentInfo, File) de forma segura
+            session.download(torrentInfo, saveDir);
 
             while (!cancelled) {
                 TorrentHandle handle = torrentHandle.get();
@@ -172,6 +197,8 @@ public class DownloadTask implements Runnable {
                 Thread.sleep(1000L);
             }
         } finally {
+            // 4. Eliminar el listener explícitamente antes de detener la sesión nativa
+            session.removeListener(listener);
             session.stop();
         }
     }
