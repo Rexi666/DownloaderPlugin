@@ -31,6 +31,10 @@ public class DownloadTask implements Runnable {
     private volatile long totalBytes = -1;
     private volatile long downloadedBytes = 0;
     private volatile HttpURLConnection activeConnection;
+    private volatile long downloadSpeedBytesPerSec = 0; // Bytes/s
+    private volatile int connectedPeers = 0;
+    private volatile int connectedSeeds = 0;
+    private volatile String torrentStateText = "";
 
     public DownloadTask(DownloaderPlugin plugin, CommandSender sender, String urlString) {
         this.plugin = plugin;
@@ -110,6 +114,9 @@ public class DownloadTask implements Runnable {
             connection.connect();
             totalBytes = connection.getContentLengthLong();
 
+            long lastSpeedTime = System.currentTimeMillis();
+            long bytesSinceLastCheck = 0;
+
             try (InputStream in = connection.getInputStream();
                  OutputStream out = Files.newOutputStream(outputFile)) {
                 byte[] buffer = new byte[8192];
@@ -117,6 +124,15 @@ public class DownloadTask implements Runnable {
                 while (!cancelled && (bytesRead = in.read(buffer)) != -1) {
                     out.write(buffer, 0, bytesRead);
                     downloadedBytes += bytesRead;
+                    bytesSinceLastCheck += bytesRead;
+
+                    long now = System.currentTimeMillis();
+                    long elapsed = now - lastSpeedTime;
+                    if (elapsed >= 1000L) {
+                        downloadSpeedBytesPerSec = (bytesSinceLastCheck * 1000L) / elapsed;
+                        bytesSinceLastCheck = 0;
+                        lastSpeedTime = now;
+                    }
                 }
             }
 
@@ -131,26 +147,53 @@ public class DownloadTask implements Runnable {
     }
 
     private void downloadTorrent(String magnetUri, File torrentFile, Path downloadDirectory) throws Exception {
+        File saveDir = downloadDirectory.toAbsolutePath().toFile();
         SessionManager session = new SessionManager();
-        AtomicReference<TorrentHandle> torrentHandle = new AtomicReference<>();
 
-        // 1. Guardar referencia fuerte al listener para evitar que el GC libere el puntero SWIG
+        // Guardar referencias fuertes para evitar que el GC libere objetos SWIG
+        AtomicReference<Throwable> nativeError = new AtomicReference<>();
+        java.util.concurrent.CountDownLatch finishedLatch = new java.util.concurrent.CountDownLatch(1);
+
         AlertListener listener = new AlertListener() {
             @Override
             public int[] types() {
-                return null;
+                return new int[]{
+                        AlertType.ADD_TORRENT.swig(),
+                        AlertType.STATE_UPDATE.swig(),
+                        AlertType.TORRENT_FINISHED.swig(),
+                        AlertType.TORRENT_ERROR.swig()
+                };
             }
 
             @Override
             public void alert(Alert<?> alert) {
                 try {
-                    if (alert.type() == AlertType.ADD_TORRENT) {
-                        TorrentHandle handle = ((AddTorrentAlert) alert).handle();
-                        torrentHandle.set(handle);
-                        handle.resume();
+                    AlertType type = alert.type();
+                    if (type == AlertType.ADD_TORRENT) {
+                        ((AddTorrentAlert) alert).handle().resume();
+                    } else if (type == AlertType.STATE_UPDATE) {
+                        java.util.List<TorrentStatus> statuses = ((org.libtorrent4j.alerts.StateUpdateAlert) alert).status();
+                        if (!statuses.isEmpty()) {
+                            TorrentStatus st = statuses.get(0);
+                            downloadedBytes = st.totalWantedDone();
+                            totalBytes = st.totalWanted();
+                            downloadSpeedBytesPerSec = st.downloadPayloadRate(); // Velocidad real de descarga en B/s
+                            connectedPeers = st.numPeers();
+                            connectedSeeds = st.numSeeds();
+                            torrentStateText = st.state().name(); // Ej: DOWNLOADING_METADATA, CHECKING_FILES, DOWNLOADING
+                            if (st.isFinished()) {
+                                finishedLatch.countDown();
+                            }
+                        }
+                    } else if (type == AlertType.TORRENT_FINISHED) {
+                        finishedLatch.countDown();
+                    } else if (type == AlertType.TORRENT_ERROR) {
+                        nativeError.set(new IOException("Error en torrent: " + alert.message()));
+                        finishedLatch.countDown();
                     }
                 } catch (Throwable t) {
-                    plugin.getLogger().log(Level.WARNING, "Error en alerta de libtorrent", t);
+                    nativeError.set(t);
+                    finishedLatch.countDown();
                 }
             }
         };
@@ -158,46 +201,35 @@ public class DownloadTask implements Runnable {
         session.addListener(listener);
 
         try {
-            // 2. Desactivar UPnP/NAT-PMP mediante settings_pack.bool_types
             org.libtorrent4j.SettingsPack sp = new org.libtorrent4j.SettingsPack();
             sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_upnp.swigValue(), false);
             sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_natpmp.swigValue(), false);
             session.start(new org.libtorrent4j.SessionParams(sp));
 
-            File saveDir = downloadDirectory.toAbsolutePath().toFile();
-            TorrentInfo torrentInfo;
-
             if (magnetUri != null) {
-                plugin.getLogger().info("Obteniendo metadatos del enlace magnet (puede tardar unos segundos)...");
-                // Descarga los metadatos del magnet (timeout de 60 segundos) y crea el TorrentInfo
-                byte[] metadata = session.fetchMagnet(magnetUri, 60, saveDir);
-                if (metadata == null) {
-                    throw new IOException("No se pudieron obtener los metadatos del enlace magnet (tiempo agotado o sin peers).");
+                plugin.getLogger().info("Iniciando descarga torrent desde enlace magnet.");
+                org.libtorrent4j.AddTorrentParams params = org.libtorrent4j.AddTorrentParams.parseMagnetUri(magnetUri);
+                params.setSavePath(saveDir.getAbsolutePath());
+                org.libtorrent4j.swig.error_code ec = new org.libtorrent4j.swig.error_code();
+                session.swig().add_torrent(params.swig(), ec);
+                if (ec.value() != 0) {
+                    throw new IOException("Error al añadir magnet: " + ec.message());
                 }
-                torrentInfo = TorrentInfo.bdecode(metadata);
-                plugin.getLogger().info("Metadatos obtenidos. Iniciando descarga de: " + torrentInfo.name());
             } else {
                 plugin.getLogger().info("Iniciando descarga torrent desde archivo .torrent.");
-                torrentInfo = new TorrentInfo(torrentFile);
+                session.download(new TorrentInfo(torrentFile), saveDir);
             }
 
-            // 3. Ahora ambos casos usan download(TorrentInfo, File) de forma segura
-            session.download(torrentInfo, saveDir);
-
-            while (!cancelled) {
-                TorrentHandle handle = torrentHandle.get();
-                if (handle != null && handle.isValid()) {
-                    TorrentStatus status = handle.status();
-                    downloadedBytes = status.totalWantedDone();
-                    totalBytes = status.totalWanted();
-                    if (status.isFinished()) {
-                        break;
-                    }
-                }
+            // En lugar de llamar a handle.isValid(), pedimos actualizaciones de estado de forma segura
+            while (!cancelled && finishedLatch.getCount() > 0) {
+                session.postTorrentUpdates();
                 Thread.sleep(1000L);
             }
+
+            if (nativeError.get() != null) {
+                throw new Exception(nativeError.get());
+            }
         } finally {
-            // 4. Eliminar el listener explícitamente antes de detener la sesión nativa
             session.removeListener(listener);
             session.stop();
         }
@@ -238,6 +270,7 @@ public class DownloadTask implements Runnable {
         int percent = getProgressPercent();
         long downloaded = getDownloadedBytes();
         long total = getTotalBytes();
+        long speed = downloadSpeedBytesPerSec;
 
         double downloadedMB = downloaded / 1_000_000.0;
         double totalMB = total / 1_000_000.0;
@@ -245,13 +278,49 @@ public class DownloadTask implements Runnable {
         double totalGB = total / 1_000_000_000.0;
 
         String bar = createProgressBar(percent);
+        String speedText = formatSpeed(speed);
+        String etaText = formatEta(total - downloaded, speed);
+
+        String peerInfo = "";
+        if (urlString.regionMatches(true, 0, "magnet:", 0, 7) || urlString.toLowerCase().endsWith(".torrent")) {
+            peerInfo = String.format(" | §bPeers: %d (%d seeds)§r", connectedPeers, connectedSeeds);
+            if (!torrentStateText.isEmpty() && speed == 0 && downloaded == 0) {
+                peerInfo += " §7[" + torrentStateText + "]§r";
+            }
+        }
 
         if (total > 0) {
-            return String.format("[§a%s§r] §a%d%% (%.2f MB - %.2f GB / %.2f MB - %.2f GB)",
-                    bar, percent, downloadedMB, downloadedGB, totalMB, totalGB);
+            return String.format("[§a%s§r] §a%d%% (%.2f MB - %.2f GB / %.2f MB - %.2f GB) §e| %s | ETA: %s§r%s",
+                    bar, percent, downloadedMB, downloadedGB, totalMB, totalGB, speedText, etaText, peerInfo);
         } else {
-            return String.format("[§a%s§r] §a?%% (%.2f MB - %.2f GB / ? MB - ? GB)",
-                    bar, downloadedMB, downloadedGB);
+            return String.format("[§a%s§r] §a?%% (%.2f MB - %.2f GB / ? MB - ? GB) §e| %s | ETA: ?§r%s",
+                    bar, downloadedMB, downloadedGB, speedText, peerInfo);
+        }
+    }
+
+    private String formatSpeed(long bytesPerSec) {
+        if (bytesPerSec <= 0) return "0.00 KB/s";
+        if (bytesPerSec >= 1_000_000) {
+            return String.format("%.2f MB/s", bytesPerSec / 1_000_000.0);
+        }
+        return String.format("%.2f KB/s", bytesPerSec / 1_000.0);
+    }
+
+    private String formatEta(long remainingBytes, long bytesPerSec) {
+        if (remainingBytes <= 0 || bytesPerSec <= 0) {
+            return "∞";
+        }
+        long totalSeconds = remainingBytes / bytesPerSec;
+        long hours = totalSeconds / 3600;
+        long minutes = (totalSeconds % 3600) / 60;
+        long seconds = totalSeconds % 60;
+
+        if (hours > 0) {
+            return String.format("%dh %02dm %02ds", hours, minutes, seconds);
+        } else if (minutes > 0) {
+            return String.format("%dm %02ds", minutes, seconds);
+        } else {
+            return String.format("%ds", seconds);
         }
     }
 
