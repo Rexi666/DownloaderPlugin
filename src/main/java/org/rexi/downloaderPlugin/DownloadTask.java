@@ -204,6 +204,14 @@ public class DownloadTask implements Runnable {
             org.libtorrent4j.SettingsPack sp = new org.libtorrent4j.SettingsPack();
             sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_upnp.swigValue(), false);
             sp.setBoolean(org.libtorrent4j.swig.settings_pack.bool_types.enable_natpmp.swigValue(), false);
+
+            // 1. Limitar conexiones máximas (evita abrir 200+ sockets y buffers nativos)
+            sp.setInteger(org.libtorrent4j.swig.settings_pack.int_types.connections_limit.swigValue(), 60);
+
+            // 2. Limitar cola de escritura en disco en RAM (en bytes: 4 MB) y buffer de envío (2 MB)
+            sp.setInteger(org.libtorrent4j.swig.settings_pack.int_types.max_queued_disk_bytes.swigValue(), 4 * 1024 * 1024);
+            sp.setInteger(org.libtorrent4j.swig.settings_pack.int_types.send_buffer_watermark.swigValue(), 2 * 1024 * 1024);
+
             session.start(new org.libtorrent4j.SessionParams(sp));
 
             if (magnetUri != null) {
